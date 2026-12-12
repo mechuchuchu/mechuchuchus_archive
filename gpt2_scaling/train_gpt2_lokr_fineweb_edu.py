@@ -518,6 +518,17 @@ def main() -> None:
     )
     parser.add_argument("--grad-accum", type=int, default=training_cfg.get("grad_accum", 1))
     parser.add_argument("--steps", type=int, default=training_cfg.get("steps", 1000))
+    parser.add_argument(
+        "--compile",
+        action=argparse.BooleanOptionalAction,
+        default=training_cfg.get("compile", False),
+        help="compile the GPT-2 module with torch.compile",
+    )
+    parser.add_argument(
+        "--compile-mode",
+        choices=("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"),
+        default=training_cfg.get("compile_mode", "default"),
+    )
     parser.add_argument("--learning-rate", type=float, default=optimizer_cfg.get("learning_rate", 1e-3))
     parser.add_argument("--warmup-steps", type=int, default=training_cfg.get("warmup_steps", 4))
     parser.add_argument("--merge-every", type=int, default=training_cfg.get("merge_every", 40))
@@ -571,6 +582,8 @@ def main() -> None:
             "microbatch_size": args.microbatch_size,
             "grad_accum": args.grad_accum,
             "steps": args.steps,
+            "compile": args.compile,
+            "compile_mode": args.compile_mode,
             "warmup_steps": args.warmup_steps,
             "merge_every": args.merge_every,
             "grad_clip": args.grad_clip,
@@ -736,6 +749,13 @@ def main() -> None:
         flush=True,
     )
 
+    checkpoint_model = model
+    if args.compile:
+        if not hasattr(torch, "compile"):
+            raise RuntimeError("--compile requires a PyTorch build with torch.compile")
+        model = torch.compile(model, mode=args.compile_mode)
+        print(f"torch.compile enabled (mode={args.compile_mode})", flush=True)
+
     scaler = torch.amp.GradScaler("cuda", enabled=(autocast_dtype == torch.float16 and device.type == "cuda"))
     adapter_warmup_left = 0
     model.train()
@@ -813,7 +833,7 @@ def main() -> None:
             adapter_warmup_left -= 1
 
         if completed_steps % args.merge_every == 0:
-            reset_parameters = merge_and_reset_adapters(model)
+            reset_parameters = merge_and_reset_adapters(checkpoint_model)
             for parameter in reset_parameters:
                 optimizer.state.pop(parameter, None)
             adapter_warmup_left = args.warmup_steps
@@ -859,8 +879,8 @@ def main() -> None:
         "adapters": adapter_cfg,
     }
     checkpoint = {
-        "model_state_dict": model.state_dict(),
-        "model_config": model.config.to_dict(),
+        "model_state_dict": checkpoint_model.state_dict(),
+        "model_config": checkpoint_model.config.to_dict(),
         "training_args": training_args,
         "config": resolved_config,
         "trainable_params": trainable_params,
