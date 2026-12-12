@@ -1,0 +1,61 @@
+# GPT-2 architecture and weights use the standard GPT2Config initialization;
+# only the tokenizer is loaded from the pretrained "gpt2" repository.
+model:
+  tokenizer: gpt2
+  seq_len: 512
+  n_layer: 12
+  n_head: 12
+  n_embd: 768
+  init:
+    type: default
+  dropout:
+    # Separate values are also accepted as one scalar for all three dropouts.
+    embedding: 0
+    residual: 0
+    attention: 0
+
+dataset:
+  name: HuggingFaceFW/fineweb-edu
+  config: sample-10BT
+  text_field: text
+  shuffle_buffer: 10000
+
+training:
+  microbatch_size: 8
+  grad_accum: 8
+  steps: 1000 # optimizer updates
+  warmup_steps: 4
+  merge_every: 40
+  grad_clip: 1.0
+  dtype: auto
+  seed: 42
+
+optimizer:
+  learning_rate: 0.001
+  weight_decay: 0.01
+
+adapters:
+  rank: 32
+  alpha: 16.0
+  token_embedding: lora
+  position_embedding: lora
+  lm_head: lora
+  matrix: lokr
+  # Supported matrix/head modes: full (or full_rank), lora, loha, lokr.
+  # Embeddings support full/full_rank and lora. rank/alpha apply to LoRA/LoHa;
+  # LoKr factor shapes are inferred from each matrix shape.
+  # Globs override `matrix`; later matching entries take precedence.
+  targets: {}
+  # Example:
+  # targets:
+  #   "transformer.h.*.attn.c_attn": loha
+  #   "transformer.h.0.mlp.c_fc": full
+
+validation:
+  documents: 1024
+  batches: 8
+  every: 100
+
+logging:
+  log_every: 1
+  output_dir: runs/gpt2-lokr-fineweb-edu
