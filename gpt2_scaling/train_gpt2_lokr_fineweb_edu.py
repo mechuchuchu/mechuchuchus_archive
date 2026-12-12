@@ -26,8 +26,10 @@ import csv
 from fnmatch import fnmatchcase
 import json
 import math
+import pickle
 import random
 import time
+import uuid
 from pathlib import Path
 from typing import Iterable, Iterator
 
@@ -443,7 +445,15 @@ def append_metrics(path: Path, row: dict[str, object], write_header: bool = Fals
         if write_header:
             writer.writeheader()
         writer.writerow(row)
+
+
+def save_pickle_log(path: Path, config: dict, metrics: list[dict[str, object]]) -> None:
+    """Atomically persist the resolved YAML config and accumulated metrics."""
+    temporary_path = path.with_name(path.name + ".tmp")
+    with temporary_path.open("wb") as handle:
+        pickle.dump({"config": config, "metrics": metrics}, handle, protocol=pickle.HIGHEST_PROTOCOL)
         handle.flush()
+    temporary_path.replace(path)
 
 
 def set_group_learning_rates(
@@ -556,6 +566,7 @@ def main() -> None:
         type=Path,
         default=Path(logging_cfg.get("output_dir", "runs/gpt2-lokr-fineweb-edu")),
     )
+    parser.add_argument("--pickle-name", default=logging_cfg.get("pickle_name"))
     args = parser.parse_args()
     adapter_cfg = dict(adapter_cfg)
     adapter_cfg["rank"] = args.adapter_rank
@@ -597,7 +608,11 @@ def main() -> None:
             "batches": args.val_batches,
             "every": args.val_every,
         },
-        "logging": {"log_every": args.log_every, "output_dir": str(args.output_dir)},
+        "logging": {
+            "log_every": args.log_every,
+            "output_dir": str(args.output_dir),
+            "pickle_name": args.pickle_name,
+        },
     }
 
     if args.block_size < 2 or args.microbatch_size < 1 or args.grad_accum < 1 or args.steps < 1:
@@ -726,28 +741,43 @@ def main() -> None:
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = args.output_dir / "metrics.csv"
+    if args.pickle_name:
+        pickle_name = Path(args.pickle_name)
+        if pickle_name.suffix.lower() != ".pkl":
+            pickle_name = pickle_name.with_suffix(".pkl") if pickle_name.suffix else pickle_name.with_name(
+                pickle_name.name + ".pkl"
+            )
+        pickle_path = pickle_name if pickle_name.is_absolute() else args.output_dir / pickle_name
+    else:
+        pickle_name = Path(f"{uuid.uuid4().hex}.pkl")
+        pickle_path = args.output_dir / pickle_name
+    if pickle_path.resolve() == metrics_path.resolve():
+        raise ValueError("pickle log path must be separate from metrics.csv")
+    pickle_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_config["logging"]["pickle_name"] = pickle_path.name
     metrics_path.write_text("", encoding="utf-8")
+    metrics_history: list[dict[str, object]] = []
     initial_val_loss = evaluate(model, validation_batches, device, autocast_dtype)
-    append_metrics(
-        metrics_path,
-        {
-            "step": 0,
-            "tokens": 0,
-            "train_loss": "",
-            "val_loss": initial_val_loss,
-            "tokens_per_sec": 0.0,
-            "lr": 0.0,
-            "trainable_params": trainable_params,
-            "optimizer_comm_bytes_per_step": comm_bytes_per_step,
-            "cumulative_optimizer_comm_bytes": 0,
-        },
-        write_header=True,
-    )
+    baseline_row = {
+        "step": 0,
+        "tokens": 0,
+        "train_loss": "",
+        "val_loss": initial_val_loss,
+        "tokens_per_sec": 0.0,
+        "lr": 0.0,
+        "trainable_params": trainable_params,
+        "optimizer_comm_bytes_per_step": comm_bytes_per_step,
+        "cumulative_optimizer_comm_bytes": 0,
+    }
+    append_metrics(metrics_path, baseline_row, write_header=True)
+    metrics_history.append(baseline_row)
+    save_pickle_log(pickle_path, resolved_config, metrics_history)
     print(
         f"step=0 tokens=0 train_loss=- val_loss={initial_val_loss:.4f} tokens/s=0.0 "
         f"trainable_params={trainable_params:,} comm={comm_bytes_per_step / (1024 ** 2):.2f}MiB/opt-step",
         flush=True,
     )
+    print(f"metrics_csv={metrics_path} metrics_pickle={pickle_path}", flush=True)
 
     checkpoint_model = model
     if args.compile:
@@ -856,20 +886,20 @@ def main() -> None:
                 f"comm_total={cumulative_comm_bytes / (1024 ** 3):.2f}GiB",
                 flush=True,
             )
-            append_metrics(
-                metrics_path,
-                {
-                    "step": completed_steps,
-                    "tokens": tokens_seen,
-                    "train_loss": mean_train_loss,
-                    "val_loss": val_loss,
-                    "tokens_per_sec": tokens_per_second,
-                    "lr": current_lr,
-                    "trainable_params": trainable_params,
-                    "optimizer_comm_bytes_per_step": comm_bytes_per_step,
-                    "cumulative_optimizer_comm_bytes": cumulative_comm_bytes,
-                },
-            )
+            metric_row = {
+                "step": completed_steps,
+                "tokens": tokens_seen,
+                "train_loss": mean_train_loss,
+                "val_loss": val_loss,
+                "tokens_per_sec": tokens_per_second,
+                "lr": current_lr,
+                "trainable_params": trainable_params,
+                "optimizer_comm_bytes_per_step": comm_bytes_per_step,
+                "cumulative_optimizer_comm_bytes": cumulative_comm_bytes,
+            }
+            append_metrics(metrics_path, metric_row)
+            metrics_history.append(metric_row)
+            save_pickle_log(pickle_path, resolved_config, metrics_history)
             report_loss_token_sum = 0.0
             report_tokens = 0
 
@@ -877,6 +907,7 @@ def main() -> None:
         "config": str(args.config),
         "output_dir": str(args.output_dir),
         "adapters": adapter_cfg,
+        "pickle_path": str(pickle_path),
     }
     checkpoint = {
         "model_state_dict": checkpoint_model.state_dict(),
