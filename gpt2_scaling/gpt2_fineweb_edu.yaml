@@ -24,6 +24,8 @@ training:
   microbatch_size: 8
   grad_accum: 8
   steps: 1000 # optimizer updates
+  compile: false
+  compile_mode: default # default, reduce-overhead, max-autotune, max-autotune-no-cudagraphs
   warmup_steps: 4
   merge_every: 40
   grad_clip: 1.0
