@@ -270,6 +270,8 @@ def append_metrics(path: Path, row: dict[str, object], write_header: bool = Fals
         "tokens_per_sec",
         "optimizer",
         "trainable_params",
+        "bf16_parameter_count",
+        "bf16_gradient_count",
         "fp8_weight_params",
         "fp8_gradient_params",
         "nvfp4_gradient_params",
@@ -600,11 +602,15 @@ def main() -> None:
         if nvfp4_gradient_param_count
         else 0
     )
+    bf16_parameter_count = trainable_param_count - fp8_weight_param_count
+    bf16_gradient_count = (
+        trainable_param_count - fp8_gradient_param_count - nvfp4_gradient_param_count
+    )
     if communication_enabled:
         communication_bytes_per_step = (
-            bf16_parameter_copies * bf16_bytes * trainable_param_count
+            bf16_parameter_copies * bf16_bytes * bf16_parameter_count
             + fp8_parameter_copies * fp8_bytes * fp8_weight_param_count
-            + bf16_gradient_copies * bf16_bytes * trainable_param_count
+            + bf16_gradient_copies * bf16_bytes * bf16_gradient_count
             + fp8_gradient_copies * fp8_bytes * fp8_gradient_param_count
             + nvfp4_gradient_copies * nvfp4_gradient_storage_bytes
         )
@@ -706,6 +712,8 @@ def main() -> None:
         "tokens_per_sec": 0.0,
         "optimizer": args.optimizer,
         "trainable_params": trainable_param_count,
+        "bf16_parameter_count": bf16_parameter_count,
+        "bf16_gradient_count": bf16_gradient_count,
         "fp8_weight_params": fp8_weight_param_count,
         "fp8_gradient_params": fp8_gradient_param_count,
         "nvfp4_gradient_params": nvfp4_gradient_param_count,
@@ -720,7 +728,10 @@ def main() -> None:
         f"grad_groups={sorted(gradient_groups) if gradient_enabled else []} "
         f"grad_format={args.gradient_format} accum={accumulation_dtype} "
         f"weight_fp8={sorted(weight_groups) if weight_enabled else []} "
-        f"trainable_params={trainable_param_count:,} fp8_weight_params={fp8_weight_param_count:,} "
+        f"trainable_params={trainable_param_count:,} "
+        f"bf16_parameter_count={bf16_parameter_count:,} "
+        f"bf16_gradient_count={bf16_gradient_count:,} "
+        f"fp8_weight_params={fp8_weight_param_count:,} "
         f"fp8_gradient_params={fp8_gradient_param_count:,} "
         f"nvfp4_gradient_params={nvfp4_gradient_param_count:,} "
         f"comm={communication_bytes_per_step:,}B/opt-step",
@@ -820,6 +831,8 @@ def main() -> None:
                 "tokens_per_sec": tokens_per_second,
                 "optimizer": args.optimizer,
                 "trainable_params": trainable_param_count,
+                "bf16_parameter_count": bf16_parameter_count,
+                "bf16_gradient_count": bf16_gradient_count,
                 "fp8_weight_params": fp8_weight_param_count,
                 "fp8_gradient_params": fp8_gradient_param_count,
                 "nvfp4_gradient_params": nvfp4_gradient_param_count,
