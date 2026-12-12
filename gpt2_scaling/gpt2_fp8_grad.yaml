@@ -16,17 +16,17 @@ dataset:
   shuffle_buffer: 10000
 
 training:
-  microbatch_size: 
-  grad_accum: 8
+  microbatch_size: 4
+  grad_accum: 16
   steps: 1000
-  compile: false
+  compile: true
   compile_mode: default # default, reduce-overhead, max-autotune, max-autotune-no-cudagraphs
   compute_dtype: auto
   grad_clip: 1.0
   seed: 42
 
 optimizer:
-  type: adamw # adamw or muon; Muon uses AdamW for non-matrix parameters.
+  type: muon # adamw or muon; Muon uses AdamW for non-matrix parameters.
   learning_rate: 0.0003
   muon_learning_rate: 0.01
   weight_decay: 0.01
@@ -43,11 +43,14 @@ fp8:
     format: e4m3
     groups: [attention, mlp, embedding]
   gradients:
-    enabled: true
+    enabled: false
+    # e4m3/e5m2 use FP8; nvfp4 uses TorchAO NVFP4 roundtrip quantization.
     format: e4m3
-    accumulation_dtype: bf16
+    # auto resolves to BF16 for FP8 and FP32 for NVFP4.
+    accumulation_dtype: auto
+    nvfp4_device: auto # auto tries the gradient device, then falls back to CPU; also cpu or same.
     # Valid groups: attention, mlp, embedding, lm_head, norm, other.
-    # Unselected gradients are cast directly to BF16 before accumulation.
+    # Unselected gradients accumulate directly in accumulation_dtype.
     groups: [attention, mlp, embedding, lm_head, norm, other]
 
 communication:
@@ -56,12 +59,15 @@ communication:
   fp8_bytes: 1
   # Estimated bytes per optimizer update. bf16_bytes=2 already accounts for
   # BF16 element width; copy counts are separate and default to one.
-  # = 2*BF16_param_count + FP8_param_count
-  #   + 2*BF16_gradient_count + FP8_gradient_count
+  # = BF16 params/gradients + FP8 parameter/gradient copies
+  #   + NVFP4 packed gradient values, E4M3 block scales, and FP32 tensor scales.
   bf16_parameter_copies: 1
   fp8_parameter_copies: 1
   bf16_gradient_copies: 1
   fp8_gradient_copies: 1
+  nvfp4_gradient_copies: 1
+  nvfp4_scale_bytes_per_block: 1 # E4M3 scale per 16 FP4 values.
+  nvfp4_tensor_scale_bytes: 4 # FP32 global scale per parameter tensor.
 
 validation:
   documents: 1024
@@ -73,7 +79,3 @@ logging:
   output_dir: runs/gpt2-fp8-grad
   pickle_name: null # null generates a fresh UUID-based .pkl name for each run.
 
-logging:
-  log_every: 10
-  output_dir: runs/gpt2-fp8-grad
-  pickle_name: null # null generates a fresh UUID-based .pkl name for each run.
