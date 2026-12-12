@@ -149,15 +149,14 @@ def nvfp4_roundtrip(
 def estimate_nvfp4_storage_bytes(
     parameters: Iterable[torch.Tensor],
     block_size: int = 16,
-    bytes_per_block_scale: int = 1,
+    bytes_per_value: float = 0.5625,
     bytes_per_tensor_scale: int = 4,
 ) -> int:
     """Estimate packed NVFP4 data and scale storage including per-parameter padding."""
     total = 0
     for parameter in parameters:
         padded_values = math.ceil(parameter.numel() / block_size) * block_size
-        total += padded_values // 2  # two FP4 values per byte
-        total += (padded_values // block_size) * bytes_per_block_scale
+        total += math.ceil(padded_values * bytes_per_value)
         total += bytes_per_tensor_scale
     return total
 
@@ -414,7 +413,8 @@ def main() -> None:
     bf16_gradient_copies = int(communication_cfg.get("bf16_gradient_copies", 1))
     fp8_gradient_copies = int(communication_cfg.get("fp8_gradient_copies", 1))
     nvfp4_gradient_copies = int(communication_cfg.get("nvfp4_gradient_copies", 1))
-    nvfp4_scale_bytes = int(communication_cfg.get("nvfp4_scale_bytes_per_block", 1))
+    nvfp4_block_size = int(communication_cfg.get("nvfp4_block_size", 16))
+    nvfp4_bytes_per_value = float(communication_cfg.get("nvfp4_bytes_per_value", 0.5625))
     nvfp4_tensor_scale_bytes = int(communication_cfg.get("nvfp4_tensor_scale_bytes", 4))
     resolved_config = {
         "model": {
@@ -473,8 +473,8 @@ def main() -> None:
             "bf16_gradient_copies": bf16_gradient_copies,
             "fp8_gradient_copies": fp8_gradient_copies,
             "nvfp4_gradient_copies": nvfp4_gradient_copies,
-            "nvfp4_block_size": 16,
-            "nvfp4_scale_bytes_per_block": nvfp4_scale_bytes,
+            "nvfp4_block_size": nvfp4_block_size,
+            "nvfp4_bytes_per_value": nvfp4_bytes_per_value,
             "nvfp4_tensor_scale_bytes": nvfp4_tensor_scale_bytes,
         },
         "validation": {
@@ -520,10 +520,14 @@ def main() -> None:
         bf16_gradient_copies,
         fp8_gradient_copies,
         nvfp4_gradient_copies,
-        nvfp4_scale_bytes,
+        nvfp4_block_size,
         nvfp4_tensor_scale_bytes,
     ) < 0:
         raise ValueError("communication byte widths and copy counts must be >= 0")
+    if nvfp4_block_size != 16:
+        raise ValueError("NVFP4 uses a fixed communication block size of 16 values")
+    if nvfp4_bytes_per_value < 0:
+        raise ValueError("communication.nvfp4_bytes_per_value must be >= 0")
     if gradient_enabled and gradient_groups and args.gradient_format == "nvfp4":
         get_nvfp4_tensor_type()
 
@@ -589,7 +593,8 @@ def main() -> None:
     nvfp4_gradient_storage_bytes = (
         estimate_nvfp4_storage_bytes(
             selected_gradient_params,
-            bytes_per_block_scale=nvfp4_scale_bytes,
+            block_size=nvfp4_block_size,
+            bytes_per_value=nvfp4_bytes_per_value,
             bytes_per_tensor_scale=nvfp4_tensor_scale_bytes,
         )
         if nvfp4_gradient_param_count
