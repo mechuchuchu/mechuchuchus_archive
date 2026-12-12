@@ -252,6 +252,17 @@ def main() -> None:
     parser.add_argument("--grad-accum", type=int, default=training_cfg.get("grad_accum", 8))
     parser.add_argument("--steps", type=int, default=training_cfg.get("steps", 1000), help="optimizer updates")
     parser.add_argument(
+        "--compile",
+        action=argparse.BooleanOptionalAction,
+        default=training_cfg.get("compile", False),
+        help="compile the GPT-2 module with torch.compile",
+    )
+    parser.add_argument(
+        "--compile-mode",
+        choices=("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"),
+        default=training_cfg.get("compile_mode", "default"),
+    )
+    parser.add_argument(
         "--optimizer", choices=("adamw", "muon"), default=optimizer_cfg.get("type", "adamw")
     )
     parser.add_argument("--learning-rate", type=float, default=optimizer_cfg.get("learning_rate", 1e-3))
@@ -316,6 +327,8 @@ def main() -> None:
             "microbatch_size": args.microbatch_size,
             "grad_accum": args.grad_accum,
             "steps": args.steps,
+            "compile": args.compile,
+            "compile_mode": args.compile_mode,
             "compute_dtype": args.compute_dtype,
             "grad_clip": args.grad_clip,
             "seed": args.seed,
@@ -482,6 +495,13 @@ def main() -> None:
         id(parameter): torch.zeros_like(parameter, dtype=torch.bfloat16)
         for parameter in trainable_params
     }
+
+    checkpoint_model = model
+    if args.compile:
+        if not hasattr(torch, "compile"):
+            raise RuntimeError("--compile requires a PyTorch build with torch.compile")
+        model = torch.compile(model, mode=args.compile_mode)
+        print(f"torch.compile enabled (mode={args.compile_mode})", flush=True)
 
     dataset = load_dataset(
         args.dataset,
@@ -653,8 +673,8 @@ def main() -> None:
     }
     torch.save(
         {
-            "model_state_dict": model.state_dict(),
-            "model_config": model.config.to_dict(),
+            "model_state_dict": checkpoint_model.state_dict(),
+            "model_config": checkpoint_model.config.to_dict(),
             "training_args": training_args,
             "config": resolved_config,
             "fp8_format": args.fp8_format,
