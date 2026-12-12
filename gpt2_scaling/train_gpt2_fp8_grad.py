@@ -2,10 +2,9 @@
 """Train GPT-2 on streaming FineWeb-Edu with optional FP8 quantization.
 
 Configured weight groups can use FP8-rounded values while keeping full-precision
-master weights. Configured gradients are dynamically scaled, rounded to FP8,
-dequantized, and accumulated in BF16; unselected gradients are cast directly to
-BF16. Muon mode uses PyTorch Muon for 2-D transformer-block weights and AdamW
-for all remaining parameters.
+master weights. Configured gradients are dynamically quantized to FP8 or NVFP4,
+dequantized, and accumulated in BF16 or FP32. Muon mode uses PyTorch Muon for
+2-D transformer-block weights and AdamW for all remaining parameters.
 """
 
 from __future__ import annotations
@@ -13,6 +12,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import pickle
 import random
 import time
@@ -71,13 +71,95 @@ def packed_batches(
         yield {"input_ids": block[:, :-1], "labels": block[:, 1:]}
 
 
-def fp8_roundtrip_to_bf16(gradient: torch.Tensor, fp8_dtype: torch.dtype) -> torch.Tensor:
-    """Per-tensor dynamic-scale FP8 quantization, returned as a BF16 tensor."""
+def fp8_roundtrip_to_dtype(
+    gradient: torch.Tensor,
+    fp8_dtype: torch.dtype,
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Per-tensor dynamic-scale FP8 quantization and dequantization."""
     source = gradient.detach().float()
     fp8_max = torch.finfo(fp8_dtype).max
     scale = (source.abs().amax() / fp8_max).clamp_min(torch.finfo(torch.float32).tiny)
     quantized = (source / scale).clamp(-fp8_max, fp8_max).to(fp8_dtype)
-    return (quantized.float() * scale).to(torch.bfloat16)
+    return (quantized.float() * scale).to(output_dtype)
+
+
+_NVFP4_FORCE_CPU = False
+
+
+def get_nvfp4_tensor_type():
+    try:
+        from torchao.prototype.mx_formats.nvfp4_tensor import NVFP4Tensor
+    except ImportError as exc:
+        raise RuntimeError(
+            "NVFP4 gradient quantization requires TorchAO with "
+            "torchao.prototype.mx_formats.nvfp4_tensor.NVFP4Tensor."
+        ) from exc
+    return NVFP4Tensor
+
+
+def nvfp4_roundtrip(
+    gradient: torch.Tensor,
+    output_dtype: torch.dtype,
+    quant_device: str,
+) -> torch.Tensor:
+    """Quantize a gradient with TorchAO NVFP4, then dequantize for accumulation."""
+    global _NVFP4_FORCE_CPU
+    nvfp4_tensor_type = get_nvfp4_tensor_type()
+    original_device = gradient.device
+    element_count = gradient.numel()
+    if element_count == 0:
+        return gradient.detach().to(dtype=output_dtype)
+    padding = (-element_count) % 16
+
+    def roundtrip_on(device: torch.device) -> torch.Tensor:
+        source = gradient.detach().reshape(-1).to(device=device, dtype=torch.float32)
+        if padding:
+            source = F.pad(source, (0, padding))
+        source = source.reshape(1, -1).contiguous()
+        # NVFP4 uses FP4 E2M1 values, E4M3 block scales, and an FP32 tensor scale.
+        per_tensor_scale = source.abs().amax().clamp_min(1e-30) / (448.0 * 6.0)
+        quantized = nvfp4_tensor_type.to_nvfp4(
+            source,
+            block_size=16,
+            per_tensor_scale=per_tensor_scale,
+            is_swizzled_scales=False,
+            use_triton_kernel=False,
+        )
+        dequantized = quantized.dequantize(torch.float32).reshape(-1)[:element_count]
+        return dequantized.reshape(gradient.shape).to(device=original_device, dtype=output_dtype)
+
+    if quant_device == "cpu":
+        return roundtrip_on(torch.device("cpu"))
+    if quant_device == "same":
+        return roundtrip_on(original_device)
+    if original_device.type == "cpu" or _NVFP4_FORCE_CPU:
+        return roundtrip_on(torch.device("cpu"))
+    try:
+        return roundtrip_on(original_device)
+    except (NotImplementedError, RuntimeError) as exc:
+        _NVFP4_FORCE_CPU = True
+        print(
+            f"NVFP4 quantization failed on {original_device}; falling back to CPU: {exc}",
+            flush=True,
+        )
+        return roundtrip_on(torch.device("cpu"))
+
+
+def estimate_nvfp4_storage_bytes(
+    parameters: Iterable[torch.Tensor],
+    block_size: int = 16,
+    bytes_per_block_scale: int = 1,
+    bytes_per_tensor_scale: int = 4,
+) -> int:
+    """Estimate packed NVFP4 data and scale storage including per-parameter padding."""
+    total = 0
+    for parameter in parameters:
+        padded_values = math.ceil(parameter.numel() / block_size) * block_size
+        total += padded_values // 2  # two FP4 values per byte
+        total += (padded_values // block_size) * bytes_per_block_scale
+        total += bytes_per_tensor_scale
+    return total
 
 
 class FP8WeightFakeQuant(nn.Module):
@@ -191,6 +273,7 @@ def append_metrics(path: Path, row: dict[str, object], write_header: bool = Fals
         "trainable_params",
         "fp8_weight_params",
         "fp8_gradient_params",
+        "nvfp4_gradient_params",
         "optimizer_comm_bytes_per_step",
         "cumulative_optimizer_comm_bytes",
     )
@@ -271,7 +354,22 @@ def main() -> None:
     parser.add_argument("--muon-momentum", type=float, default=optimizer_cfg.get("muon_momentum", 0.95))
     parser.add_argument("--muon-ns-steps", type=int, default=optimizer_cfg.get("muon_ns_steps", 5))
     parser.add_argument(
-        "--fp8-format", choices=("e4m3", "e5m2"), default=gradient_cfg.get("format", "e4m3")
+        "--gradient-format",
+        "--fp8-format",
+        dest="gradient_format",
+        choices=("e4m3", "e5m2", "nvfp4"),
+        default=gradient_cfg.get("format", "e4m3"),
+    )
+    parser.add_argument(
+        "--gradient-accumulation-dtype",
+        choices=("auto", "bf16", "fp32"),
+        default=gradient_cfg.get("accumulation_dtype", "auto"),
+    )
+    parser.add_argument(
+        "--nvfp4-device",
+        choices=("auto", "cpu", "same"),
+        default=gradient_cfg.get("nvfp4_device", "auto"),
+        help="quantize NVFP4 gradients on the same device, CPU, or auto-fallback to CPU",
     )
     parser.add_argument(
         "--compute-dtype", choices=("auto", "bf16", "fp32"), default=training_cfg.get("compute_dtype", "auto")
@@ -296,10 +394,17 @@ def main() -> None:
 
     weight_enabled = bool(weight_cfg.get("enabled", False))
     weight_groups = set(weight_cfg.get("groups", []))
-    weight_format_name = weight_cfg.get("format", args.fp8_format)
+    weight_format_name = weight_cfg.get(
+        "format", args.gradient_format if args.gradient_format in {"e4m3", "e5m2"} else "e4m3"
+    )
     gradient_enabled = bool(gradient_cfg.get("enabled", True))
     gradient_groups = set(gradient_cfg.get("groups", [])) if gradient_enabled else set()
-    accumulation_dtype = str(gradient_cfg.get("accumulation_dtype", "bf16")).lower()
+    requested_accumulation_dtype = str(args.gradient_accumulation_dtype).lower()
+    if requested_accumulation_dtype == "auto":
+        accumulation_dtype = "fp32" if args.gradient_format == "nvfp4" else "bf16"
+    else:
+        accumulation_dtype = requested_accumulation_dtype
+    accumulation_torch_dtype = torch.float32 if accumulation_dtype == "fp32" else torch.bfloat16
     master_weights = bool(weight_cfg.get("master_weights", True))
     communication_enabled = bool(communication_cfg.get("enabled", True))
     bf16_bytes = int(communication_cfg.get("bf16_bytes", 2))
@@ -308,6 +413,9 @@ def main() -> None:
     fp8_parameter_copies = int(communication_cfg.get("fp8_parameter_copies", 1))
     bf16_gradient_copies = int(communication_cfg.get("bf16_gradient_copies", 1))
     fp8_gradient_copies = int(communication_cfg.get("fp8_gradient_copies", 1))
+    nvfp4_gradient_copies = int(communication_cfg.get("nvfp4_gradient_copies", 1))
+    nvfp4_scale_bytes = int(communication_cfg.get("nvfp4_scale_bytes_per_block", 1))
+    nvfp4_tensor_scale_bytes = int(communication_cfg.get("nvfp4_tensor_scale_bytes", 4))
     resolved_config = {
         "model": {
             "tokenizer": args.tokenizer,
@@ -351,8 +459,9 @@ def main() -> None:
             "gradients": {
                 "enabled": gradient_enabled,
                 "groups": sorted(gradient_groups),
-                "format": args.fp8_format,
+                "format": args.gradient_format,
                 "accumulation_dtype": accumulation_dtype,
+                "nvfp4_device": args.nvfp4_device,
             },
         },
         "communication": {
@@ -363,6 +472,10 @@ def main() -> None:
             "fp8_parameter_copies": fp8_parameter_copies,
             "bf16_gradient_copies": bf16_gradient_copies,
             "fp8_gradient_copies": fp8_gradient_copies,
+            "nvfp4_gradient_copies": nvfp4_gradient_copies,
+            "nvfp4_block_size": 16,
+            "nvfp4_scale_bytes_per_block": nvfp4_scale_bytes,
+            "nvfp4_tensor_scale_bytes": nvfp4_tensor_scale_bytes,
         },
         "validation": {
             "documents": args.val_documents,
@@ -380,8 +493,12 @@ def main() -> None:
     unknown_groups = (weight_groups | gradient_groups) - valid_groups
     if unknown_groups:
         raise ValueError(f"Unknown FP8 group(s): {sorted(unknown_groups)}")
-    if accumulation_dtype != "bf16":
-        raise ValueError("fp8.gradients.accumulation_dtype currently must be 'bf16'")
+    if args.gradient_format not in {"e4m3", "e5m2", "nvfp4"}:
+        raise ValueError("fp8.gradients.format must be e4m3, e5m2, or nvfp4")
+    if accumulation_dtype not in {"bf16", "fp32"}:
+        raise ValueError("fp8.gradients.accumulation_dtype must be auto, bf16, or fp32")
+    if args.nvfp4_device not in {"auto", "cpu", "same"}:
+        raise ValueError("fp8.gradients.nvfp4_device must be auto, cpu, or same")
     if weight_enabled and not master_weights:
         raise ValueError("FP8 weight quantization requires master_weights: true")
     if weight_format_name not in {"e4m3", "e5m2"}:
@@ -395,9 +512,20 @@ def main() -> None:
         raise ValueError("GPT-2 dimensions must be positive and n-embd divisible by n-head")
     if any(not 0.0 <= value < 1.0 for value in dropout_values.values()):
         raise ValueError("model.dropout probabilities must be in [0, 1)")
-    if min(bf16_bytes, fp8_bytes, bf16_parameter_copies, fp8_parameter_copies,
-           bf16_gradient_copies, fp8_gradient_copies) < 0:
+    if min(
+        bf16_bytes,
+        fp8_bytes,
+        bf16_parameter_copies,
+        fp8_parameter_copies,
+        bf16_gradient_copies,
+        fp8_gradient_copies,
+        nvfp4_gradient_copies,
+        nvfp4_scale_bytes,
+        nvfp4_tensor_scale_bytes,
+    ) < 0:
         raise ValueError("communication byte widths and copy counts must be >= 0")
+    if gradient_enabled and gradient_groups and args.gradient_format == "nvfp4":
+        get_nvfp4_tensor_type()
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -405,7 +533,11 @@ def main() -> None:
         torch.cuda.manual_seed_all(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     compute_dtype = choose_compute_dtype(args.compute_dtype, device)
-    gradient_fp8_dtype = torch.float8_e4m3fn if args.fp8_format == "e4m3" else torch.float8_e5m2
+    gradient_fp8_dtype = (
+        torch.float8_e4m3fn
+        if args.gradient_format == "e4m3"
+        else torch.float8_e5m2 if args.gradient_format == "e5m2" else None
+    )
     weight_fp8_dtype = torch.float8_e4m3fn if weight_format_name == "e4m3" else torch.float8_e5m2
 
     tokenizer = GPT2TokenizerFast.from_pretrained(args.tokenizer)
@@ -442,10 +574,26 @@ def main() -> None:
     fp8_weight_param_count = sum(
         parameter.numel() for parameter in trainable_params if id(parameter) in fp8_weight_ids
     )
-    fp8_gradient_param_count = sum(
-        parameter.numel()
+    selected_gradient_params = [
+        parameter
         for parameter in trainable_params
         if gradient_enabled and group_by_param_id[id(parameter)] in gradient_groups
+    ]
+    selected_gradient_param_count = sum(parameter.numel() for parameter in selected_gradient_params)
+    fp8_gradient_param_count = (
+        selected_gradient_param_count if args.gradient_format in {"e4m3", "e5m2"} else 0
+    )
+    nvfp4_gradient_param_count = (
+        selected_gradient_param_count if args.gradient_format == "nvfp4" else 0
+    )
+    nvfp4_gradient_storage_bytes = (
+        estimate_nvfp4_storage_bytes(
+            selected_gradient_params,
+            bytes_per_block_scale=nvfp4_scale_bytes,
+            bytes_per_tensor_scale=nvfp4_tensor_scale_bytes,
+        )
+        if nvfp4_gradient_param_count
+        else 0
     )
     if communication_enabled:
         communication_bytes_per_step = (
@@ -453,6 +601,7 @@ def main() -> None:
             + fp8_parameter_copies * fp8_bytes * fp8_weight_param_count
             + bf16_gradient_copies * bf16_bytes * trainable_param_count
             + fp8_gradient_copies * fp8_bytes * fp8_gradient_param_count
+            + nvfp4_gradient_copies * nvfp4_gradient_storage_bytes
         )
     else:
         communication_bytes_per_step = 0
@@ -491,8 +640,8 @@ def main() -> None:
             ),
         ]
 
-    bf16_accumulators = {
-        id(parameter): torch.zeros_like(parameter, dtype=torch.bfloat16)
+    gradient_accumulators = {
+        id(parameter): torch.zeros_like(parameter, dtype=accumulation_torch_dtype)
         for parameter in trainable_params
     }
 
@@ -554,6 +703,7 @@ def main() -> None:
         "trainable_params": trainable_param_count,
         "fp8_weight_params": fp8_weight_param_count,
         "fp8_gradient_params": fp8_gradient_param_count,
+        "nvfp4_gradient_params": nvfp4_gradient_param_count,
         "optimizer_comm_bytes_per_step": communication_bytes_per_step,
         "cumulative_optimizer_comm_bytes": 0,
     }
@@ -562,10 +712,12 @@ def main() -> None:
     save_pickle_log(pickle_path, resolved_config, metrics_history)
     print(
         f"step=0 tokens=0 val_loss={initial_val_loss:.4f} optimizer={args.optimizer} "
-        f"grad_fp8={sorted(gradient_groups) if gradient_enabled else []} "
+        f"grad_groups={sorted(gradient_groups) if gradient_enabled else []} "
+        f"grad_format={args.gradient_format} accum={accumulation_dtype} "
         f"weight_fp8={sorted(weight_groups) if weight_enabled else []} "
         f"trainable_params={trainable_param_count:,} fp8_weight_params={fp8_weight_param_count:,} "
         f"fp8_gradient_params={fp8_gradient_param_count:,} "
+        f"nvfp4_gradient_params={nvfp4_gradient_param_count:,} "
         f"comm={communication_bytes_per_step:,}B/opt-step",
         flush=True,
     )
@@ -586,7 +738,7 @@ def main() -> None:
                 "FineWeb-Edu stream ended before a complete accumulated batch was available"
             ) from exc
         step_token_count = sum(batch["labels"].numel() for batch in microbatches)
-        for accumulator in bf16_accumulators.values():
+        for accumulator in gradient_accumulators.values():
             accumulator.zero_()
 
         for batch in microbatches:
@@ -608,20 +760,28 @@ def main() -> None:
                 if parameter.grad is not None:
                     parameter_group = group_by_param_id[id(parameter)]
                     if gradient_enabled and parameter_group in gradient_groups:
-                        accumulated_gradient = fp8_roundtrip_to_bf16(
-                            parameter.grad,
-                            gradient_fp8_dtype,
-                        )
+                        if args.gradient_format == "nvfp4":
+                            accumulated_gradient = nvfp4_roundtrip(
+                                parameter.grad,
+                                accumulation_torch_dtype,
+                                args.nvfp4_device,
+                            )
+                        else:
+                            accumulated_gradient = fp8_roundtrip_to_dtype(
+                                parameter.grad,
+                                gradient_fp8_dtype,
+                                accumulation_torch_dtype,
+                            )
                     else:
-                        accumulated_gradient = parameter.grad.detach().to(torch.bfloat16)
-                    bf16_accumulators[id(parameter)].add_(accumulated_gradient)
+                        accumulated_gradient = parameter.grad.detach().to(accumulation_torch_dtype)
+                    gradient_accumulators[id(parameter)].add_(accumulated_gradient)
                     parameter.grad = None
 
             report_loss_token_sum += loss.detach().float().item() * batch_tokens
             report_tokens += batch_tokens
 
         for parameter in trainable_params:
-            parameter.grad = bf16_accumulators[id(parameter)].to(dtype=parameter.dtype)
+            parameter.grad = gradient_accumulators[id(parameter)].to(dtype=parameter.dtype)
         if args.grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
         for optimizer in optimizers:
@@ -657,6 +817,7 @@ def main() -> None:
                 "trainable_params": trainable_param_count,
                 "fp8_weight_params": fp8_weight_param_count,
                 "fp8_gradient_params": fp8_gradient_param_count,
+                "nvfp4_gradient_params": nvfp4_gradient_param_count,
                 "optimizer_comm_bytes_per_step": communication_bytes_per_step,
                 "cumulative_optimizer_comm_bytes": cumulative_communication_bytes,
             }
@@ -677,11 +838,12 @@ def main() -> None:
             "model_config": checkpoint_model.config.to_dict(),
             "training_args": training_args,
             "config": resolved_config,
-            "fp8_format": args.fp8_format,
-            "accumulation_dtype": "bfloat16",
+            "gradient_format": args.gradient_format,
+            "accumulation_dtype": accumulation_dtype,
             "trainable_params": trainable_param_count,
             "fp8_weight_params": fp8_weight_param_count,
             "fp8_gradient_params": fp8_gradient_param_count,
+            "nvfp4_gradient_params": nvfp4_gradient_param_count,
             "optimizer_comm_bytes_per_step": communication_bytes_per_step,
         },
         args.output_dir / "final.pt",
@@ -696,3 +858,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
