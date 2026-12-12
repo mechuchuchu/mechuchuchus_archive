@@ -1,0 +1,72 @@
+model:
+  tokenizer: gpt2
+  seq_len: 512
+  n_layer: 12
+  n_head: 12
+  n_embd: 768
+  dropout:
+    embedding: 0.0
+    residual: 0.0
+    attention: 0.0
+
+dataset:
+  name: HuggingFaceFW/fineweb-edu
+  config: sample-10BT
+  text_field: text
+  shuffle_buffer: 10000
+
+training:
+  microbatch_size: 2
+  grad_accum: 8
+  steps: 1000
+  compute_dtype: auto
+  grad_clip: 1.0
+  seed: 42
+
+optimizer:
+  type: adamw # adamw or muon; Muon uses AdamW for non-matrix parameters.
+  learning_rate: 0.0003
+  muon_learning_rate: 0.01
+  weight_decay: 0.01
+  muon_momentum: 0.95
+  muon_ns_steps: 5
+
+fp8:
+  weights:
+    enabled: false
+    # Selected groups use FP8-rounded weight values; their FP32 master weights
+    # remain trainable through a straight-through estimator.
+    # The FP8 values are dequantized for compute (fake quantization, not native FP8 GEMM).
+    master_weights: true
+    format: e4m3
+    groups: [attention, mlp, embedding]
+  gradients:
+    enabled: true
+    format: e4m3
+    accumulation_dtype: bf16
+    # Valid groups: attention, mlp, embedding, lm_head, norm, other.
+    # Unselected gradients are cast directly to BF16 before accumulation.
+    groups: [attention, mlp, embedding, lm_head, norm, other]
+
+communication:
+  enabled: true
+  bf16_bytes: 2
+  fp8_bytes: 1
+  # Estimated bytes per optimizer update. bf16_bytes=2 already accounts for
+  # BF16 element width; copy counts are separate and default to one.
+  # = 2*BF16_param_count + FP8_param_count
+  #   + 2*BF16_gradient_count + FP8_gradient_count
+  bf16_parameter_copies: 1
+  fp8_parameter_copies: 1
+  bf16_gradient_copies: 1
+  fp8_gradient_copies: 1
+
+validation:
+  documents: 1024
+  batches: 8
+  every: 100
+
+logging:
+  log_every: 10
+  output_dir: runs/gpt2-fp8-grad
+  pickle_name: null # null generates a fresh UUID-based .pkl name for each run.
