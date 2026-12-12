@@ -61,3 +61,8 @@ validation:
 logging:
   log_every: 1
   output_dir: runs/gpt2-lokr-fineweb-edu
+  pickle_name: null # null generates a fresh UUID-based .pkl name for each run.
+
+logging:
+  log_every: 1
+  output_dir: runs/gpt2-lokr-fineweb-edu
