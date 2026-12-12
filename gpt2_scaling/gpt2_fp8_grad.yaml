@@ -59,14 +59,15 @@ communication:
   fp8_bytes: 1
   # Estimated bytes per optimizer update. bf16_bytes=2 already accounts for
   # BF16 element width; copy counts are separate and default to one.
-  # = BF16 params/gradients + FP8 parameter/gradient copies
-  #   + NVFP4 packed gradient values, E4M3 block scales, and FP32 tensor scales.
+  # NVFP4 effective storage is 4.5/8 bytes per value (4-bit values + one
+  # E4M3 scale per 16 values), plus the FP32 tensor scale and block padding.
   bf16_parameter_copies: 1
   fp8_parameter_copies: 1
   bf16_gradient_copies: 1
   fp8_gradient_copies: 1
   nvfp4_gradient_copies: 1
-  nvfp4_scale_bytes_per_block: 1 # E4M3 scale per 16 FP4 values.
+  nvfp4_block_size: 16
+  nvfp4_bytes_per_value: 0.5625 # 4.5 bits: packed FP4 values + E4M3 block scales.
   nvfp4_tensor_scale_bytes: 4 # FP32 global scale per parameter tensor.
 
 validation:
@@ -78,4 +79,3 @@ logging:
   log_every: 10
   output_dir: runs/gpt2-fp8-grad
   pickle_name: null # null generates a fresh UUID-based .pkl name for each run.
-
