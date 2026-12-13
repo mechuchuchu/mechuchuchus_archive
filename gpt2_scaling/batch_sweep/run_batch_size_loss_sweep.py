@@ -15,6 +15,7 @@ import json
 import os
 import pickle
 import random
+import uuid
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -487,9 +488,23 @@ def main() -> None:
         "n_embd": args.n_embd,
         "seed": args.seed,
     }
+    logging_cfg = config.get("logging", {})
+    configured_pickle_name = logging_cfg.get("pickle_name")
+    if configured_pickle_name is None:
+        pickle_name = f"{uuid.uuid4().hex}.pkl"
+    else:
+        pickle_path_part = Path(str(configured_pickle_name))
+        if pickle_path_part.suffix.lower() != ".pkl":
+            pickle_path_part = (
+                pickle_path_part.with_suffix(".pkl")
+                if pickle_path_part.suffix
+                else pickle_path_part.with_name(pickle_path_part.name + ".pkl")
+            )
+        pickle_name = pickle_path_part.name
+    pickle_path = run_root / pickle_name
+    resolved["logging"] = {"pickle_name": pickle_name}
     (run_root / "config.json").write_text(json.dumps(resolved, indent=2), encoding="utf-8")
     metrics_path = run_root / "losses.csv"
-    pickle_path = run_root / "losses.pkl"
     metrics_rows: list[dict[str, object]] = []
     fields = (
         "experiment",
