@@ -92,7 +92,7 @@ def get_nvfp4_tensor_type():
         from torchao.prototype.mx_formats.nvfp4_tensor import NVFP4Tensor
     except ImportError as exc:
         raise RuntimeError(
-            "NVFP4 gradient quantization requires TorchAO with "
+            "NVFP4 quantization requires TorchAO with "
             "torchao.prototype.mx_formats.nvfp4_tensor.NVFP4Tensor."
         ) from exc
     return NVFP4Tensor
@@ -178,6 +178,19 @@ class FP8WeightFakeQuant(nn.Module):
         return master_weight + (dequantized - master_weight).detach()
 
 
+class NVFP4WeightFakeQuant(nn.Module):
+    """Use an NVFP4-rounded weight in forward while retaining its master weight."""
+
+    def __init__(self, quant_device: str):
+        super().__init__()
+        self.quant_device = quant_device
+
+    def forward(self, master_weight: torch.Tensor) -> torch.Tensor:
+        dequantized = nvfp4_roundtrip(master_weight, master_weight.dtype, self.quant_device)
+        # Straight-through estimator: gradients update the full-precision master.
+        return master_weight + (dequantized - master_weight).detach()
+
+
 def group_for_name(name: str) -> str:
     lowered = name.lower()
     if "wte" in lowered or "wpe" in lowered or "embedding" in lowered:
@@ -193,11 +206,13 @@ def group_for_name(name: str) -> str:
     return "other"
 
 
-def install_fp8_weight_quantization(
+def install_weight_quantization(
     model: nn.Module,
     enabled: bool,
     groups: set[str],
+    weight_format: str,
     fp8_dtype: torch.dtype,
+    nvfp4_device: str,
 ) -> set[int]:
     """Parametrize selected 2-D weights; original Parameters remain masters."""
     if not enabled:
@@ -211,10 +226,15 @@ def install_fp8_weight_quantization(
         if master.ndim != 2 or parametrize.is_parametrized(module, "weight"):
             continue
         quantized_parameter_ids.add(id(master))
+        quantizer = (
+            FP8WeightFakeQuant(fp8_dtype)
+            if weight_format in {"e4m3", "e5m2"}
+            else NVFP4WeightFakeQuant(nvfp4_device)
+        )
         parametrize.register_parametrization(
             module,
             "weight",
-            FP8WeightFakeQuant(fp8_dtype),
+            quantizer,
         )
     return quantized_parameter_ids
 
@@ -273,6 +293,7 @@ def append_metrics(path: Path, row: dict[str, object], write_header: bool = Fals
         "bf16_parameter_count",
         "bf16_gradient_count",
         "fp8_weight_params",
+        "nvfp4_weight_params",
         "fp8_gradient_params",
         "nvfp4_gradient_params",
         "optimizer_comm_bytes_per_step",
@@ -370,7 +391,7 @@ def main() -> None:
         "--nvfp4-device",
         choices=("auto", "cpu", "same"),
         default=gradient_cfg.get("nvfp4_device", "auto"),
-        help="quantize NVFP4 gradients on the same device, CPU, or auto-fallback to CPU",
+        help="quantize NVFP4 weights and gradients on the same device, CPU, or auto-fallback to CPU",
     )
     parser.add_argument(
         "--compute-dtype", choices=("auto", "bf16", "fp32"), default=training_cfg.get("compute_dtype", "auto")
@@ -414,6 +435,7 @@ def main() -> None:
     fp8_parameter_copies = int(communication_cfg.get("fp8_parameter_copies", 1))
     bf16_gradient_copies = int(communication_cfg.get("bf16_gradient_copies", 1))
     fp8_gradient_copies = int(communication_cfg.get("fp8_gradient_copies", 1))
+    nvfp4_parameter_copies = int(communication_cfg.get("nvfp4_parameter_copies", 1))
     nvfp4_gradient_copies = int(communication_cfg.get("nvfp4_gradient_copies", 1))
     nvfp4_block_size = int(communication_cfg.get("nvfp4_block_size", 16))
     nvfp4_bytes_per_value = float(communication_cfg.get("nvfp4_bytes_per_value", 0.5625))
@@ -472,6 +494,7 @@ def main() -> None:
             "fp8_bytes": fp8_bytes,
             "bf16_parameter_copies": bf16_parameter_copies,
             "fp8_parameter_copies": fp8_parameter_copies,
+            "nvfp4_parameter_copies": nvfp4_parameter_copies,
             "bf16_gradient_copies": bf16_gradient_copies,
             "fp8_gradient_copies": fp8_gradient_copies,
             "nvfp4_gradient_copies": nvfp4_gradient_copies,
@@ -494,7 +517,7 @@ def main() -> None:
     valid_groups = {"attention", "mlp", "embedding", "lm_head", "norm", "other"}
     unknown_groups = (weight_groups | gradient_groups) - valid_groups
     if unknown_groups:
-        raise ValueError(f"Unknown FP8 group(s): {sorted(unknown_groups)}")
+        raise ValueError(f"Unknown quantization group(s): {sorted(unknown_groups)}")
     if args.gradient_format not in {"e4m3", "e5m2", "nvfp4"}:
         raise ValueError("fp8.gradients.format must be e4m3, e5m2, or nvfp4")
     if accumulation_dtype not in {"bf16", "fp32"}:
@@ -502,9 +525,9 @@ def main() -> None:
     if args.nvfp4_device not in {"auto", "cpu", "same"}:
         raise ValueError("fp8.gradients.nvfp4_device must be auto, cpu, or same")
     if weight_enabled and not master_weights:
-        raise ValueError("FP8 weight quantization requires master_weights: true")
-    if weight_format_name not in {"e4m3", "e5m2"}:
-        raise ValueError("fp8.weights.format must be e4m3 or e5m2")
+        raise ValueError("Quantized weight fake quantization requires master_weights: true")
+    if weight_format_name not in {"e4m3", "e5m2", "nvfp4"}:
+        raise ValueError("fp8.weights.format must be e4m3, e5m2, or nvfp4")
 
     if min(args.seq_len, args.microbatch_size, args.grad_accum, args.steps) < 1:
         raise ValueError("seq-len, microbatch-size, grad-accum, and steps must be >= 1")
@@ -521,6 +544,7 @@ def main() -> None:
         fp8_parameter_copies,
         bf16_gradient_copies,
         fp8_gradient_copies,
+        nvfp4_parameter_copies,
         nvfp4_gradient_copies,
         nvfp4_block_size,
         nvfp4_tensor_scale_bytes,
@@ -531,6 +555,8 @@ def main() -> None:
     if nvfp4_bytes_per_value < 0:
         raise ValueError("communication.nvfp4_bytes_per_value must be >= 0")
     if gradient_enabled and gradient_groups and args.gradient_format == "nvfp4":
+        get_nvfp4_tensor_type()
+    if weight_enabled and weight_format_name == "nvfp4":
         get_nvfp4_tensor_type()
 
     random.seed(args.seed)
@@ -570,15 +596,34 @@ def main() -> None:
     named_trainable = [(name, p) for name, p in model.named_parameters() if p.requires_grad]
     trainable_params = [p for _, p in named_trainable]
     group_by_param_id = {id(parameter): group_for_name(name) for name, parameter in named_trainable}
-    fp8_weight_ids = install_fp8_weight_quantization(
+    quantized_weight_ids = install_weight_quantization(
         model,
         weight_enabled,
         weight_groups,
+        weight_format_name,
         weight_fp8_dtype,
+        args.nvfp4_device,
     )
     trainable_param_count = sum(parameter.numel() for parameter in trainable_params)
     fp8_weight_param_count = sum(
-        parameter.numel() for parameter in trainable_params if id(parameter) in fp8_weight_ids
+        parameter.numel()
+        for parameter in trainable_params
+        if id(parameter) in quantized_weight_ids and weight_format_name in {"e4m3", "e5m2"}
+    )
+    nvfp4_weight_param_count = sum(
+        parameter.numel()
+        for parameter in trainable_params
+        if id(parameter) in quantized_weight_ids and weight_format_name == "nvfp4"
+    )
+    nvfp4_weight_storage_bytes = (
+        estimate_nvfp4_storage_bytes(
+            [parameter for parameter in trainable_params if id(parameter) in quantized_weight_ids],
+            block_size=nvfp4_block_size,
+            bytes_per_value=nvfp4_bytes_per_value,
+            bytes_per_tensor_scale=nvfp4_tensor_scale_bytes,
+        )
+        if nvfp4_weight_param_count
+        else 0
     )
     selected_gradient_params = [
         parameter
@@ -602,7 +647,7 @@ def main() -> None:
         if nvfp4_gradient_param_count
         else 0
     )
-    bf16_parameter_count = trainable_param_count - fp8_weight_param_count
+    bf16_parameter_count = trainable_param_count - fp8_weight_param_count - nvfp4_weight_param_count
     bf16_gradient_count = (
         trainable_param_count - fp8_gradient_param_count - nvfp4_gradient_param_count
     )
@@ -610,6 +655,7 @@ def main() -> None:
         communication_bytes_per_step = (
             bf16_parameter_copies * bf16_bytes * bf16_parameter_count
             + fp8_parameter_copies * fp8_bytes * fp8_weight_param_count
+            + nvfp4_parameter_copies * nvfp4_weight_storage_bytes
             + bf16_gradient_copies * bf16_bytes * bf16_gradient_count
             + fp8_gradient_copies * fp8_bytes * fp8_gradient_param_count
             + nvfp4_gradient_copies * nvfp4_gradient_storage_bytes
@@ -715,6 +761,7 @@ def main() -> None:
         "bf16_parameter_count": bf16_parameter_count,
         "bf16_gradient_count": bf16_gradient_count,
         "fp8_weight_params": fp8_weight_param_count,
+        "nvfp4_weight_params": nvfp4_weight_param_count,
         "fp8_gradient_params": fp8_gradient_param_count,
         "nvfp4_gradient_params": nvfp4_gradient_param_count,
         "optimizer_comm_bytes_per_step": communication_bytes_per_step,
@@ -727,11 +774,13 @@ def main() -> None:
         f"step=0 tokens=0 val_loss={initial_val_loss:.4f} optimizer={args.optimizer} "
         f"grad_groups={sorted(gradient_groups) if gradient_enabled else []} "
         f"grad_format={args.gradient_format} accum={accumulation_dtype} "
-        f"weight_fp8={sorted(weight_groups) if weight_enabled else []} "
+        f"weight_quantization={weight_format_name if weight_enabled else 'off'} "
+        f"weight_groups={sorted(weight_groups) if weight_enabled else []} "
         f"trainable_params={trainable_param_count:,} "
         f"bf16_parameter_count={bf16_parameter_count:,} "
         f"bf16_gradient_count={bf16_gradient_count:,} "
         f"fp8_weight_params={fp8_weight_param_count:,} "
+        f"nvfp4_weight_params={nvfp4_weight_param_count:,} "
         f"fp8_gradient_params={fp8_gradient_param_count:,} "
         f"nvfp4_gradient_params={nvfp4_gradient_param_count:,} "
         f"comm={communication_bytes_per_step:,}B/opt-step",
@@ -834,6 +883,7 @@ def main() -> None:
                 "bf16_parameter_count": bf16_parameter_count,
                 "bf16_gradient_count": bf16_gradient_count,
                 "fp8_weight_params": fp8_weight_param_count,
+                "nvfp4_weight_params": nvfp4_weight_param_count,
                 "fp8_gradient_params": fp8_gradient_param_count,
                 "nvfp4_gradient_params": nvfp4_gradient_param_count,
                 "optimizer_comm_bytes_per_step": communication_bytes_per_step,
@@ -860,6 +910,7 @@ def main() -> None:
             "accumulation_dtype": accumulation_dtype,
             "trainable_params": trainable_param_count,
             "fp8_weight_params": fp8_weight_param_count,
+            "nvfp4_weight_params": nvfp4_weight_param_count,
             "fp8_gradient_params": fp8_gradient_param_count,
             "nvfp4_gradient_params": nvfp4_gradient_param_count,
             "optimizer_comm_bytes_per_step": communication_bytes_per_step,
@@ -872,6 +923,10 @@ def main() -> None:
     with (args.output_dir / "config_used.yaml").open("w", encoding="utf-8") as handle:
         yaml.safe_dump(resolved_config, handle, sort_keys=False, allow_unicode=True)
     print(f"Saved checkpoint to {args.output_dir / 'final.pt'}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
 
 
 if __name__ == "__main__":
