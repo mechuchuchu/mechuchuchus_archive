@@ -243,7 +243,6 @@ def train_one_run(
     validation_docs,
     exponent_range: tuple[int, int],
     optimizer_name: str,
-    batch_size: int,
     csv_writer,
     metrics_handle,
     metrics_rows: list[dict[str, object]],
@@ -272,7 +271,8 @@ def train_one_run(
     seen_documents = 0
     seen_tokens = 0
     range_label = f"{exponent_range[0]}-{exponent_range[1]}"
-    experiment = f"range_{range_label}/{optimizer_name}/batch_{batch_size}"
+    batch_sizes = [2**exponent for exponent in range(exponent_range[0], exponent_range[1] + 1)]
+    experiment = f"range_{range_label}/{optimizer_name}/cyclic_batch_size"
     initial_val_loss = evaluate(
         model,
         validation_docs,
@@ -284,7 +284,7 @@ def train_one_run(
         "experiment": experiment,
         "range_exponents": range_label,
         "optimizer": optimizer_name,
-        "batch_size_documents": batch_size,
+        "batch_size_documents": "",
         "step": 0,
         "documents_seen": 0,
         "tokens_seen": 0,
@@ -304,6 +304,7 @@ def train_one_run(
 
     model.train()
     for step in range(1, args.steps + 1):
+        batch_size = batch_sizes[(step - 1) % len(batch_sizes)]
         batch_docs = []
         for _ in range(batch_size):
             try:
@@ -400,6 +401,9 @@ def main() -> None:
         parse_exponent_range(str(value))
         for value in sweep_cfg.get("ranges", ["3-8", "4-9"])
     ]
+    batch_size_schedule = sweep_cfg.get("batch_size_schedule", "cycle")
+    if batch_size_schedule != "cycle":
+        raise ValueError("sweep.batch_size_schedule must be 'cycle'")
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=config_args.config)
@@ -469,12 +473,7 @@ def main() -> None:
     for low, high in args.ranges:
         if low < 0 or high < low:
             raise ValueError("Each exponent range must satisfy 0 <= low <= high")
-    batch_runs = [
-        (exp_range, 2**exponent)
-        for exp_range in args.ranges
-        for exponent in range(exp_range[0], exp_range[1] + 1)
-    ]
-    if not batch_runs:
+    if not args.ranges:
         raise ValueError("At least one exponent range is required")
 
     run_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -498,7 +497,10 @@ def main() -> None:
         "text_field": args.text_field,
         "tokenizer": args.tokenizer,
         "document_definition": "one source document, truncated to seq_len plus EOS and padded",
-        "batch_size_documents": sorted({batch_size for _, batch_size in batch_runs}),
+        "batch_size_documents": sorted(
+            {2**exponent for low, high in args.ranges for exponent in range(low, high + 1)}
+        ),
+        "batch_size_schedule": "ascending power-of-two cycle, one batch size per optimizer step",
         "ranges_exponents": [list(pair) for pair in args.ranges],
         "optimizers": args.optimizers,
         "steps": args.steps,
@@ -552,9 +554,7 @@ def main() -> None:
         csv_writer = csv.DictWriter(metrics_handle, fieldnames=fields)
         csv_writer.writeheader()
         metrics_handle.flush()
-        for exponent_range, batch_size in batch_runs:
-            if batch_size <= 0 or batch_size & (batch_size - 1):
-                raise AssertionError("Generated batch size is not a power of two")
+        for exponent_range in args.ranges:
             for optimizer_name in args.optimizers:
                 train_one_run(
                     args,
@@ -562,7 +562,6 @@ def main() -> None:
                     validation_docs,
                     exponent_range,
                     optimizer_name,
-                    batch_size,
                     csv_writer,
                     metrics_handle,
                     metrics_rows,
@@ -576,3 +575,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
