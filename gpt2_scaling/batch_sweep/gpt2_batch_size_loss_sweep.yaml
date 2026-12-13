@@ -14,9 +14,9 @@ dataset:
 
 sweep:
   # Exponent ranges produce document batch sizes 8..256 and 16..512.
-  ranges: ["3-8", "4-9"]
+  ranges: ["2-7","3-8", "4-9"]
   optimizers: [adamw, muon]
-  steps: 50
+  steps: 500
   microbatch_docs: 4
   eval_every: 10
   val_documents: 128
