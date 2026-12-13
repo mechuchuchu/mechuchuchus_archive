@@ -8,7 +8,30 @@ RUN_ROOT="${RUN_ROOT:-$SCRIPT_DIR/runs/quant_optimizer_sweep_adamw}"
 CONFIG_DIR="$RUN_ROOT/configs"
 PICKLE_DIR="$RUN_ROOT/pickles"
 
-for arg in "$@"; do
+selected_experiments=()
+training_args=()
+while (($# > 0)); do
+  case "$1" in
+    --only)
+      if (($# < 2)); then
+        echo "--only requires an experiment name." >&2
+        exit 2
+      fi
+      selected_experiments+=("$2")
+      shift 2
+      ;;
+    --only=*)
+      selected_experiments+=("${1#*=}")
+      shift
+      ;;
+    *)
+      training_args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+for arg in "${training_args[@]}"; do
   case "$arg" in
     --config|--config=*|--output-dir|--output-dir=*|--pickle-name|--pickle-name=*|\
       --optimizer|--optimizer=*|--gradient-format|--gradient-format=*|\
@@ -110,8 +133,28 @@ quantization_experiments=(
   nvfp4_grad_nvfp4_weights_with_lm_head
 )
 
+experiments_to_run=("${quantization_experiments[@]}")
+if ((${#selected_experiments[@]})); then
+  experiments_to_run=()
+  for selected in "${selected_experiments[@]}"; do
+    found=false
+    for available in "${quantization_experiments[@]}"; do
+      if [[ "$selected" == "$available" ]]; then
+        found=true
+        break
+      fi
+    done
+    if [[ "$found" != true ]]; then
+      echo "Unknown experiment: $selected" >&2
+      echo "Available experiments: ${quantization_experiments[*]}" >&2
+      exit 2
+    fi
+    experiments_to_run+=("$selected")
+  done
+fi
+
 for optimizer in "${optimizers[@]}"; do
-  for quantization in "${quantization_experiments[@]}"; do
+  for quantization in "${experiments_to_run[@]}"; do
     name="${optimizer}_${quantization}"
     config_path="$CONFIG_DIR/$name.yaml"
     run_dir="$RUN_ROOT/$name"
@@ -119,7 +162,7 @@ for optimizer in "${optimizers[@]}"; do
 
     echo
     echo "===== Starting $name ====="
-    "$PYTHON_BIN" "$SCRIPT_DIR/train_gpt2_fp8_grad.py" --config "$config_path" "$@" --optimizer "$optimizer"
+    "$PYTHON_BIN" "$SCRIPT_DIR/train_gpt2_fp8_grad.py" --config "$config_path" "${training_args[@]}" --optimizer "$optimizer"
 
     if [[ ! -f "$pickle_path" ]]; then
       echo "Expected pickle was not created: $pickle_path" >&2
@@ -132,4 +175,3 @@ done
 
 echo
 echo "All runs completed. Pickle files: $PICKLE_DIR"
-
