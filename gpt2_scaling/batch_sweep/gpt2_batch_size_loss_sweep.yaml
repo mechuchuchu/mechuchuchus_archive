@@ -13,8 +13,9 @@ dataset:
   shuffle_buffer: 10000
 
 sweep:
-  # Exponent ranges produce document batch sizes 8..256 and 16..512.
+  # Each configured exponent range cycles its powers of two across optimizer steps.
   ranges: ["2-7","3-8", "4-9"]
+  batch_size_schedule: cycle # Ascending powers of two, one effective batch per optimizer step.
   optimizers: [adamw, muon]
   steps: 500
   microbatch_docs: 4
@@ -34,3 +35,4 @@ runtime:
 logging:
   output_dir: runs/batch_size_loss_sweep
   pickle_name: null # null creates a UUID-based .pkl filename.
+
