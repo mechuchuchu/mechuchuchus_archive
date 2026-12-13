@@ -1,0 +1,36 @@
+model:
+  tokenizer: gpt2
+  seq_len: 1024
+  n_layer: 12
+  n_head: 12
+  n_embd: 768
+  dropout: 0.0
+
+dataset:
+  name: HuggingFaceFW/fineweb-edu
+  config: sample-10BT
+  text_field: text
+  shuffle_buffer: 10000
+
+sweep:
+  # Exponent ranges produce document batch sizes 8..256 and 16..512.
+  ranges: ["3-8", "4-9"]
+  optimizers: [adamw, muon]
+  steps: 50
+  microbatch_docs: 4
+  eval_every: 10
+  val_documents: 128
+  learning_rate: 0.0003
+  weight_decay: 0.01
+  muon_momentum: 0.95
+  muon_ns_steps: 5
+  seed: 42
+
+runtime:
+  device: auto # auto, cpu, cuda
+  compute_dtype: auto # auto, bf16, fp32; gradient accumulation stays BF16
+  cpu_threads: 4
+
+logging:
+  output_dir: runs/batch_size_loss_sweep
+  pickle_name: null # null creates a UUID-based .pkl filename.
