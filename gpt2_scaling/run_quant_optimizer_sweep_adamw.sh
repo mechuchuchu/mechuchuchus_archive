@@ -48,23 +48,27 @@ config_dir = run_root / "configs"
 
 quantization_experiments = [
     # Unquantized BF16 compute baseline.
-    ("bf16_baseline", False, [], False, "e5m2", [], "bf16"),
+    ("bf16_baseline", False, [], "e4m3", False, "e5m2", [], "bf16"),
     # Isolate FP8 gradient quantization, keeping master weights unquantized.
-    ("fp8_e5m2_grad_only", False, [], True, "e5m2", ["attention", "mlp", "embedding", "lm_head", "norm", "other"], "auto"),
+    ("fp8_e5m2_grad_only", False, [], "e4m3", True, "e5m2", ["attention", "mlp", "embedding", "lm_head", "norm", "other"], "auto"),
     # FP8 E4M3 weights and E5M2 gradients; lm_head weights stay unquantized.
-    ("fp8_e4m3_weights_e5m2_gradients", True, ["attention", "mlp", "embedding"], True, "e5m2", ["attention", "mlp", "embedding", "lm_head", "norm", "other"], "auto"),
+    ("fp8_e4m3_weights_e5m2_gradients", True, ["attention", "mlp", "embedding"], "e4m3", True, "e5m2", ["attention", "mlp", "embedding", "lm_head", "norm", "other"], "auto"),
     # NVFP4 gradients, with FP8 weight fake quantization disabled.
-    ("nvfp4_grad_only", False, [], True, "nvfp4", ["attention", "mlp", "embedding", "lm_head", "norm", "other"], "auto"),
+    ("nvfp4_grad_only", False, [], "e4m3", True, "nvfp4", ["attention", "mlp", "embedding", "lm_head", "norm", "other"], "auto"),
     # NVFP4 gradients plus FP8 weights; lm_head remains unquantized.
-    ("nvfp4_grad_fp8_weights_no_lm_head", True, ["attention", "mlp", "embedding"], True, "nvfp4", ["attention", "mlp", "embedding", "lm_head", "norm", "other"], "auto"),
+    ("nvfp4_grad_fp8_weights_no_lm_head", True, ["attention", "mlp", "embedding"], "e4m3", True, "nvfp4", ["attention", "mlp", "embedding", "lm_head", "norm", "other"], "auto"),
     # Same as above, with lm_head included in FP8 weight fake quantization.
-    ("nvfp4_grad_fp8_weights_with_lm_head", True, ["attention", "mlp", "embedding", "lm_head"], True, "nvfp4", ["attention", "mlp", "embedding", "lm_head", "norm", "other"], "auto"),
+    ("nvfp4_grad_fp8_weights_with_lm_head", True, ["attention", "mlp", "embedding", "lm_head"], "e4m3", True, "nvfp4", ["attention", "mlp", "embedding", "lm_head", "norm", "other"], "auto"),
+    # NVFP4 gradients and weights; lm_head weights stay unquantized.
+    ("nvfp4_grad_nvfp4_weights_no_lm_head", True, ["attention", "mlp", "embedding"], "nvfp4", True, "nvfp4", ["attention", "mlp", "embedding", "lm_head", "norm", "other"], "auto"),
+    # NVFP4 gradients and weights, including lm_head weights.
+    ("nvfp4_grad_nvfp4_weights_with_lm_head", True, ["attention", "mlp", "embedding", "lm_head"], "nvfp4", True, "nvfp4", ["attention", "mlp", "embedding", "lm_head", "norm", "other"], "auto"),
 ]
 
 optimizers = ("adamw",)
 
 for optimizer in optimizers:
-    for short_name, weights_on, weight_groups, gradients_on, grad_format, grad_groups, compute_dtype in quantization_experiments:
+    for short_name, weights_on, weight_groups, weight_format, gradients_on, grad_format, grad_groups, compute_dtype in quantization_experiments:
         name = f"{optimizer}_{short_name}"
         with base_path.open(encoding="utf-8") as handle:
             config = yaml.safe_load(handle) or {}
@@ -74,7 +78,7 @@ for optimizer in optimizers:
         weights = config.setdefault("fp8", {}).setdefault("weights", {})
         weights["enabled"] = weights_on
         weights["master_weights"] = True
-        weights["format"] = "e4m3"
+        weights["format"] = weight_format
         weights["groups"] = weight_groups
 
         gradients = config["fp8"].setdefault("gradients", {})
@@ -102,6 +106,8 @@ quantization_experiments=(
   nvfp4_grad_only
   nvfp4_grad_fp8_weights_no_lm_head
   nvfp4_grad_fp8_weights_with_lm_head
+  nvfp4_grad_nvfp4_weights_no_lm_head
+  nvfp4_grad_nvfp4_weights_with_lm_head
 )
 
 for optimizer in "${optimizers[@]}"; do
@@ -126,3 +132,4 @@ done
 
 echo
 echo "All runs completed. Pickle files: $PICKLE_DIR"
+
