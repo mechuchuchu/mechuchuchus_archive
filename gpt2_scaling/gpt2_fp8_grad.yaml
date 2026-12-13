@@ -36,9 +36,9 @@ optimizer:
 fp8:
   weights:
     enabled: false
-    # Selected groups use FP8-rounded weight values; their FP32 master weights
-    # remain trainable through a straight-through estimator.
-    # The FP8 values are dequantized for compute (fake quantization, not native FP8 GEMM).
+    # Selected groups use the configured FP8 or NVFP4 format; full-precision
+    # master weights remain trainable through a straight-through estimator.
+    # Quantized values are dequantized for compute (fake quantization).
     master_weights: true
     format: e4m3
     groups: [attention, mlp, embedding]
@@ -48,7 +48,7 @@ fp8:
     format: e4m3
     # auto resolves to BF16 for FP8 and FP32 for NVFP4.
     accumulation_dtype: auto
-    nvfp4_device: auto # auto tries the gradient device, then falls back to CPU; also cpu or same.
+    nvfp4_device: auto # auto tries the tensor device, then falls back to CPU; also cpu or same.
     # Valid groups: attention, mlp, embedding, lm_head, norm, other.
     # Unselected gradients accumulate directly in accumulation_dtype.
     groups: [attention, mlp, embedding, lm_head, norm, other]
@@ -64,6 +64,7 @@ communication:
   # E4M3 scale per 16 values), plus the FP32 tensor scale and block padding.
   bf16_parameter_copies: 1
   fp8_parameter_copies: 1
+  nvfp4_parameter_copies: 1
   bf16_gradient_copies: 1
   fp8_gradient_copies: 1
   nvfp4_gradient_copies: 1
@@ -80,3 +81,4 @@ logging:
   log_every: 10
   output_dir: runs/gpt2-fp8-grad
   pickle_name: null # null generates a fresh UUID-based .pkl name for each run.
+
