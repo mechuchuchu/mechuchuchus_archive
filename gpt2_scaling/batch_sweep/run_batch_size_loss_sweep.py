@@ -379,48 +379,74 @@ def train_one_run(
 
 def main() -> None:
     script_dir = Path(__file__).resolve().parent
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=script_dir / "gpt2_fp8_grad.yaml")
-    parser.add_argument("--ranges", nargs="+", type=parse_exponent_range, default=[(3, 8), (4, 9)])
-    parser.add_argument("--optimizers", nargs="+", choices=("adamw", "muon"), default=["adamw", "muon"])
-    parser.add_argument("--steps", type=int, default=50)
-    parser.add_argument("--microbatch-docs", type=int, default=4)
-    parser.add_argument("--eval-every", type=int, default=10)
-    parser.add_argument("--val-documents", type=int, default=128)
-    parser.add_argument("--learning-rate", type=float, default=3e-4)
-    parser.add_argument("--weight-decay", type=float, default=0.01)
-    parser.add_argument("--muon-momentum", type=float, default=0.95)
-    parser.add_argument("--muon-ns-steps", type=int, default=5)
-    parser.add_argument("--seq-len", type=int)
-    parser.add_argument("--n-layer", type=int)
-    parser.add_argument("--n-head", type=int)
-    parser.add_argument("--n-embd", type=int)
-    parser.add_argument("--dropout", type=float, default=0.0)
-    parser.add_argument("--dataset")
-    parser.add_argument("--dataset-config")
-    parser.add_argument("--text-field")
-    parser.add_argument("--tokenizer")
-    parser.add_argument("--shuffle-buffer", type=int)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
-    parser.add_argument("--compute-dtype", choices=("auto", "bf16", "fp32"), default="auto")
-    parser.add_argument("--cpu-threads", type=int, default=4)
-    parser.add_argument("--output-dir", type=Path, default=script_dir / "runs/batch_size_loss_sweep")
-    args = parser.parse_args()
-
-    with args.config.open(encoding="utf-8") as handle:
+    config_parser = argparse.ArgumentParser(add_help=False)
+    config_parser.add_argument(
+        "--config",
+        type=Path,
+        default=script_dir / "gpt2_batch_size_loss_sweep.yaml",
+    )
+    config_args, _ = config_parser.parse_known_args()
+    with config_args.config.open(encoding="utf-8") as handle:
         config = yaml.safe_load(handle) or {}
     model_cfg = config.get("model", {})
     data_cfg = config.get("dataset", {})
-    args.seq_len = args.seq_len or int(model_cfg.get("seq_len", 512))
-    args.n_layer = args.n_layer or int(model_cfg.get("n_layer", 12))
-    args.n_head = args.n_head or int(model_cfg.get("n_head", 12))
-    args.n_embd = args.n_embd or int(model_cfg.get("n_embd", 768))
-    args.dataset = args.dataset or data_cfg.get("name", "HuggingFaceFW/fineweb-edu")
-    args.dataset_config = args.dataset_config or data_cfg.get("config", "sample-10BT")
-    args.text_field = args.text_field or data_cfg.get("text_field", "text")
-    args.tokenizer = args.tokenizer or model_cfg.get("tokenizer", "gpt2")
-    args.shuffle_buffer = args.shuffle_buffer or int(data_cfg.get("shuffle_buffer", 10_000))
+    sweep_cfg = config.get("sweep", {})
+    runtime_cfg = config.get("runtime", {})
+    logging_cfg = config.get("logging", {})
+    dropout_cfg = model_cfg.get("dropout", 0.0)
+    if isinstance(dropout_cfg, dict):
+        dropout_cfg = dropout_cfg.get("residual", 0.0)
+    configured_ranges = [
+        parse_exponent_range(str(value))
+        for value in sweep_cfg.get("ranges", ["3-8", "4-9"])
+    ]
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=config_args.config)
+    parser.add_argument("--ranges", nargs="+", type=parse_exponent_range, default=configured_ranges)
+    parser.add_argument(
+        "--optimizers",
+        nargs="+",
+        choices=("adamw", "muon"),
+        default=sweep_cfg.get("optimizers", ["adamw", "muon"]),
+    )
+    parser.add_argument("--steps", type=int, default=int(sweep_cfg.get("steps", 50)))
+    parser.add_argument("--microbatch-docs", type=int, default=int(sweep_cfg.get("microbatch_docs", 4)))
+    parser.add_argument("--eval-every", type=int, default=int(sweep_cfg.get("eval_every", 10)))
+    parser.add_argument("--val-documents", type=int, default=int(sweep_cfg.get("val_documents", 128)))
+    parser.add_argument("--learning-rate", type=float, default=float(sweep_cfg.get("learning_rate", 3e-4)))
+    parser.add_argument("--weight-decay", type=float, default=float(sweep_cfg.get("weight_decay", 0.01)))
+    parser.add_argument("--muon-momentum", type=float, default=float(sweep_cfg.get("muon_momentum", 0.95)))
+    parser.add_argument("--muon-ns-steps", type=int, default=int(sweep_cfg.get("muon_ns_steps", 5)))
+    parser.add_argument("--seq-len", type=int, default=int(model_cfg.get("seq_len", 512)))
+    parser.add_argument("--n-layer", type=int, default=int(model_cfg.get("n_layer", 12)))
+    parser.add_argument("--n-head", type=int, default=int(model_cfg.get("n_head", 12)))
+    parser.add_argument("--n-embd", type=int, default=int(model_cfg.get("n_embd", 768)))
+    parser.add_argument("--dropout", type=float, default=float(dropout_cfg))
+    parser.add_argument("--dataset", default=data_cfg.get("name", "HuggingFaceFW/fineweb-edu"))
+    parser.add_argument("--dataset-config", default=data_cfg.get("config", "sample-10BT"))
+    parser.add_argument("--text-field", default=data_cfg.get("text_field", "text"))
+    parser.add_argument("--tokenizer", default=model_cfg.get("tokenizer", "gpt2"))
+    parser.add_argument("--shuffle-buffer", type=int, default=int(data_cfg.get("shuffle_buffer", 10_000)))
+    parser.add_argument("--seed", type=int, default=int(sweep_cfg.get("seed", 42)))
+    parser.add_argument(
+        "--device",
+        choices=("auto", "cpu", "cuda"),
+        default=runtime_cfg.get("device", "auto"),
+    )
+    parser.add_argument(
+        "--compute-dtype",
+        choices=("auto", "bf16", "fp32"),
+        default=runtime_cfg.get("compute_dtype", "auto"),
+    )
+    parser.add_argument("--cpu-threads", type=int, default=int(runtime_cfg.get("cpu_threads", 4)))
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path(logging_cfg.get("output_dir", "runs/batch_size_loss_sweep")),
+    )
+    args = parser.parse_args()
+
 
     if args.steps < 1 or args.microbatch_docs < 1 or args.eval_every < 1 or args.val_documents < 1:
         raise ValueError("steps, microbatch-docs, eval-every, and val-documents must be >= 1")
@@ -488,7 +514,6 @@ def main() -> None:
         "n_embd": args.n_embd,
         "seed": args.seed,
     }
-    logging_cfg = config.get("logging", {})
     configured_pickle_name = logging_cfg.get("pickle_name")
     if configured_pickle_name is None:
         pickle_name = f"{uuid.uuid4().hex}.pkl"
